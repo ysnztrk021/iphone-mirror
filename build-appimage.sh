@@ -80,22 +80,30 @@ import_session() {
   done
 }
 check_receiver() {
-  local i pid children
+  local i pid child exe logs
   systemctl --user reset-failed iphone-mirroring.service || true
   systemctl --user start iphone-mirroring.service
   for i in {1..20}; do
     sleep 1
     pid=$(systemctl --user show -p MainPID --value iphone-mirroring.service)
-    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && systemctl --user is-active --quiet iphone-mirroring.service; then
-      children=$(ps -o comm= --ppid "$pid" || true)
-      if grep -qx '[[:space:]]*uxplay[[:space:]]*' <<< "$children" &&
-         ss -ltnH 'sport = :35000' | grep -q .; then
-        sleep 2
-        if systemctl --user is-active --quiet iphone-mirroring.service && kill -0 "$pid" 2>/dev/null; then return 0; fi
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || continue
+    systemctl --user is-active --quiet iphone-mirroring.service || continue
+    logs=$(journalctl --user -u iphone-mirroring.service "_PID=$pid" -b --no-pager -o cat 2>/dev/null || true)
+    if [[ "$logs" != *"advertised AirPlay service"* ]]; then continue; fi
+    # Compare executable paths rather than the process display name or one fixed port.
+    for child in $(ps -o pid= --ppid "$pid"); do
+      exe=$(readlink "/proc/$child/exe" 2>/dev/null || true)
+      if [[ "$exe" == "$DEST/references/uxplay-clean/build/uxplay" ]]; then
+        sleep 1
+        if systemctl --user is-active --quiet iphone-mirroring.service &&
+           [[ "$(systemctl --user show -p MainPID --value iphone-mirroring.service)" == "$pid" ]] &&
+           [[ "$(readlink "/proc/$child/exe" 2>/dev/null || true)" == "$exe" ]]; then
+          return 0
+        fi
       fi
-    fi
+    done
   done
-  echo 'AirPlay receiver did not become ready.'
+  echo 'Could not verify AirPlay advertisement and receiver process; consult logs.'
   return 1
 }
 start_all() {
