@@ -15,6 +15,39 @@ _records = json.loads(_config.read_text()) if _config.exists() else {}
 DEVICE_ROUTES = {(v['airplay'], v['model']): k for k, v in _records.items() if k in ('iphone', 'ipad')}
 DEVICE_LINE = re.compile(r"^connection request from .* \(([^()]*)\) with deviceID = ([0-9A-Fa-f:]{17})\s*$")
 
+# Run the PIN window separately from the receiver manager.
+pin_dialog = None
+current_pin = None
+
+def hide_pin():
+    global pin_dialog, current_pin
+    if pin_dialog is not None:
+        if pin_dialog.poll() is None:
+            pin_dialog.terminate()
+            try:
+                pin_dialog.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pin_dialog.kill()
+                pin_dialog.wait()
+        pin_dialog = None
+    current_pin = None
+
+def show_pin(code):
+    global pin_dialog, current_pin
+    if current_pin == code and pin_dialog is not None and pin_dialog.poll() is None:
+        return
+    hide_pin()
+    try:
+        pin_dialog = subprocess.Popen(
+            ["/usr/bin/python", str(ROOT / "app/airplay_pin.py")],
+            stdin=subprocess.PIPE, text=True, cwd=ROOT
+        )
+        pin_dialog.stdin.write(code + "\n")
+        pin_dialog.stdin.close()
+        current_pin = code
+    except (OSError, ValueError):
+        print("[APP] Unable to open PIN window; see receiver log.", flush=True)
+
 def stop_client():
     global client
     if client is not None:
@@ -53,7 +86,11 @@ signal.signal(signal.SIGINT, shutdown)
 def read_events(proc, events):
     try:
         for line in proc.stdout:
-            if line.strip().startswith("connection request from"):
+            pin = re.search(r"CLIENT MUST NOW ENTER PIN[^0-9]*(\d{4})(?!\d)", line, re.I)
+            if pin:
+                print(line.rstrip(), flush=True)
+                events.put(("pin", pin.group(1)))
+            elif line.strip().startswith("connection request from"):
                 match = DEVICE_LINE.match(line.strip())
                 route = DEVICE_ROUTES.get((match[2].upper(), match[1]), "disabled") if match else "disabled"
                 # Preserve the log for diagnosis and queue the device before video-start events.
@@ -119,7 +156,9 @@ while not shutdown_requested:
                 break
             if shutdown_requested:
                 break
-            if isinstance(event, tuple) and event[0] == "device":
+            if isinstance(event, tuple) and event[0] == "pin":
+                show_pin(event[1])
+            elif isinstance(event, tuple) and event[0] == "device":
                 route = event[1]
                 if active_target is not None and route != active_target:
                     # No attempt to change the destination of a live window.
@@ -132,12 +171,14 @@ while not shutdown_requested:
                     ambiguous = True
                 candidate = route
             elif event == "start":
+                hide_pin()
                 if active_target is None:
                     active_target = candidate if candidate is not None and not ambiguous else "disabled"
                     if active_target == "disabled":
                         print("[APP] Unknown or ambiguous AirPlay device: video only", flush=True)
                 start_client(active_target)
             elif event == "stop":
+                hide_pin()
                 stop_client()
                 candidate = None
                 active_target = None
@@ -145,6 +186,7 @@ while not shutdown_requested:
             elif event == "eof":
                 break
     finally:
+        hide_pin()
         stop_client()
         stop_receiver(uxplay)
         reader.join(timeout=2)
