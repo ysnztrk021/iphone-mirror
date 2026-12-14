@@ -82,7 +82,7 @@ After=graphical-session.target
 PartOf=graphical-session.target
 [Service]
 Type=simple
-WorkingDirectory="$ROOT"
+WorkingDirectory=$ROOT
 ExecStart=/usr/bin/python -u "$ROOT/app/session_manager.py"
 Restart=on-failure
 RestartSec=3
