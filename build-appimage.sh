@@ -4,7 +4,7 @@ set -Eeuo pipefail
 ROOT=$(pwd -P)
 [[ $(uname -m) == x86_64 ]] || { echo 'x86_64 only'; exit 1; }
 [[ $EUID != 0 ]] || { echo 'Build as a normal user'; exit 1; }
-for f in install.sh uninstall.sh configure-devices.py app/session_manager.py control/mirror_touch.py app/assets/iphone-mirroring.svg deployment/patches/uxplay-commit.txt deployment/patches/uxplay-custom.patch; do
+for f in install.sh uninstall.sh configure-devices.py app/session_manager.py app/setup_window.py control/mirror_touch.py app/assets/iphone-mirroring.svg deployment/patches/uxplay-commit.txt deployment/patches/uxplay-custom.patch; do
   [[ -f $f ]] || { echo "Missing $f: run in iphone-mirror-release"; exit 1; }
 done
 for c in git cmake ninja python curl rsvg-convert; do command -v "$c" >/dev/null || { echo "Missing build tool: $c"; exit 1; }; done
@@ -81,7 +81,7 @@ import_session() {
 }
 check_receiver() {
   local i pid child exe logs
-  systemctl --user reset-failed iphone-mirroring.service || true
+  systemctl --user reset-failed iphone-mirroring.service 2>/dev/null || true
   systemctl --user start iphone-mirroring.service
   for i in {1..20}; do
     sleep 1
@@ -123,12 +123,32 @@ start_all() {
 if [[ ${1:-} == --uninstall ]]; then exec bash "$DEST/uninstall.sh"; fi
 if [[ -f "$DEST/.appimage-setup-complete" ]] || [[ -f "$DEST/install.sh" && -f /opt/iphone-mirror/.release-kit-installed && -f "$HOME/.config/systemd/user/iphone-mirroring.service" ]]; then
   grep -Fq "$DEST/app/session_manager.py" "$HOME/.config/systemd/user/iphone-mirroring.service"
-  if [[ ${1:-} == --configure ]]; then exec /usr/bin/python "$DEST/configure-devices.py"; fi
-  if ! cmp -s "$HERE/payload/references/uxplay-clean/build/uxplay" "$DEST/references/uxplay-clean/build/uxplay"; then
+  # Refresh all user-space runtime files when a new image is opened.
+  if ! diff -qr --exclude=__pycache__ "$HERE/payload/app" "$DEST/app" >/dev/null ||
+     ! cmp -s "$HERE/payload/control/mirror_touch.py" "$DEST/control/mirror_touch.py" ||
+     ! cmp -s "$HERE/payload/references/uxplay-clean/build/uxplay" "$DEST/references/uxplay-clean/build/uxplay"; then
+    /usr/bin/python -m py_compile "$DEST/app/session_manager.py"
+    backup=$(mktemp -d "$STATE/update.XXXXXXXX")
+    cp -a "$DEST/app" "$DEST/control" "$DEST/references" "$backup/"
     systemctl --user stop iphone-mirroring.service
+    cp -a "$HERE/payload/app/." "$DEST/app/"
+    chmod -R u+rwX "$DEST/app"
+    cp -a "$HERE/payload/control/." "$DEST/control/"
+    chmod -R u+rwX "$DEST/control"
     install -m 755 "$HERE/payload/references/uxplay-clean/build/uxplay" "$DEST/references/uxplay-clean/build/uxplay.new"
     mv -f "$DEST/references/uxplay-clean/build/uxplay.new" "$DEST/references/uxplay-clean/build/uxplay"
+    cp "$HERE/payload/configure-devices.py" "$DEST/configure-devices.py"
+    if ! /usr/bin/python -m py_compile "$DEST/app/"*.py "$DEST/control/mirror_touch.py"; then
+      cp -a "$backup/app/." "$DEST/app/"
+      cp -a "$backup/control/." "$DEST/control/"
+      cp -a "$backup/references/." "$DEST/references/"
+      systemctl --user start iphone-mirroring.service
+      exit 1
+    fi
   fi
+  sed -i 's/^WorkingDirectory="\(.*\)"$/WorkingDirectory=\1/' "$HOME/.config/systemd/user/iphone-mirroring.service"
+  systemctl --user daemon-reload
+
   start_all
   touch "$DEST/.appimage-setup-complete"
 else
@@ -171,8 +191,8 @@ fi
 echo 'AirPlay and Bluetooth services are running.'
 echo 'On your iPhone or iPad, open Screen Mirroring and select iPhone Mirror.'
 echo 'The PIN appears below when your device connects.'
-echo "To configure touch and keyboard: ${APPIMAGE:-$0} --configure"
-exec journalctl --user -u iphone-mirroring.service -n 0 -f
+echo "Opening device setup…"
+exec /usr/bin/python "$DEST/app/setup_window.py"
 
 RUN
 chmod +x "$app/AppRun"
