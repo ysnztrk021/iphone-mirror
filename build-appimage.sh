@@ -124,11 +124,34 @@ if [[ -f "$DEST/.appimage-setup-complete" ]] || [[ -f "$DEST/install.sh" && -f /
   start_all
   touch "$DEST/.appimage-setup-complete"
 else
-  [[ ! -e /opt/iphone-mirror && ! -e "$DEST" && ! -e "$HOME/.config/systemd/user/iphone-mirroring.service" ]] || { echo 'Existing or incomplete installation; refusing to overwrite unrelated files.'; read -r -p 'Press Enter to close...' || true; exit 1; }
+  # A previous attempt can leave the extracted payload but no installed services.
+  # Never overwrite an unrelated system installation or a different checkout.
+  for existing in /opt/iphone-mirror /etc/systemd/system/iphone-mirror-hid.service /etc/systemd/system/bluetooth.service.d/iphone-mirror.conf "$HOME/.config/systemd/user/iphone-mirroring.service" "$HOME/.local/share/applications/iphone-mirroring.desktop" "$HOME/.config/autostart/iphone-mirroring.desktop"; do
+    if [[ -e "$existing" || -L "$existing" ]]; then
+      echo "Existing system installation or launcher: $existing. Refusing to overwrite."
+      read -r -p 'Press Enter to close...' || true
+      exit 1
+    fi
+  done
+  if [[ -e "$DEST" || -L "$DEST" ]]; then
+    [[ -d "$DEST" && ! -L "$DEST" && -O "$DEST" && -f "$DEST/install.sh" && -f "$DEST/app/session_manager.py" ]] || { echo "Unrecognized directory: $DEST"; exit 1; }
+    backup=$(mktemp -d "$DEST.incomplete.XXXXXXXX")
+    mv -- "$DEST" "$backup/payload"
+    echo "Recovered interrupted setup; previous files retained in $backup"
+  fi
   mkdir -p "$(dirname "$DEST")"
   cp -a "$HERE/payload" "$DEST"
   chmod -R u+rwX "$DEST"
-  bash "$DEST/install.sh"
+  if ! bash "$DEST/install.sh"; then
+    echo "Installation failed. See the messages above and $LOG."
+    if [[ ! -e /opt/iphone-mirror && ! -e /etc/systemd/system/iphone-mirror-hid.service && ! -e "$HOME/.config/systemd/user/iphone-mirroring.service" ]]; then
+      backup=$(mktemp -d "$DEST.incomplete.XXXXXXXX")
+      mv -- "$DEST" "$backup/payload"
+      echo "No system deployment found; you can launch this AppImage again to retry."
+    fi
+    read -r -p 'Press Enter to close...' || true
+    exit 1
+  fi
   if [[ ! -f /opt/iphone-mirror/.release-kit-installed ]]; then
     echo 'Installation cancelled or stopped before system setup.'
     mv "$DEST" "$DEST.incomplete.$(date +%s)"
