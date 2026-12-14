@@ -7,7 +7,7 @@ ROOT=$(pwd -P)
 for f in install.sh uninstall.sh configure-devices.py app/session_manager.py control/mirror_touch.py app/assets/iphone-mirroring.svg deployment/patches/uxplay-commit.txt deployment/patches/uxplay-custom.patch; do
   [[ -f $f ]] || { echo "Missing $f: run in iphone-mirror-release"; exit 1; }
 done
-for c in git cmake ninja python curl; do command -v "$c" >/dev/null || { echo "Missing build tool: $c"; exit 1; }; done
+for c in git cmake ninja python curl rsvg-convert; do command -v "$c" >/dev/null || { echo "Missing build tool: $c"; exit 1; }; done
 [[ -d licenses ]] || { echo 'Missing upstream license notices; review release export'; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -23,7 +23,7 @@ git clone https://github.com/FDH2/UxPlay.git "$src"
 git -C "$src" checkout --detach "$commit"
 git -C "$src" apply --check "$ROOT/deployment/patches/uxplay-custom.patch"
 git -C "$src" apply "$ROOT/deployment/patches/uxplay-custom.patch"
-cmake -S "$src" -B "$src/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S "$src" -B "$src/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DNO_MARCH_NATIVE=ON
 cmake --build "$src/build" --parallel "$(nproc)"
 mkdir -p "$payload/references/uxplay-clean/build"
 install -m 755 "$src/build/uxplay" "$payload/references/uxplay-clean/build/uxplay"
@@ -36,7 +36,8 @@ from pathlib import Path
 p=Path(sys.argv[1]); s=p.read_text()
 a=s.index('commit=$(tr '); b=s.index('/usr/bin/python -m py_compile',a)
 s=s[:a]+'''[[ -x "$ROOT/references/uxplay-clean/build/uxplay" ]] || { echo 'Bundled UxPlay is missing'; exit 1; }
-if ldd "$ROOT/references/uxplay-clean/build/uxplay" | grep -q 'not found'; then
+libs=$(ldd "$ROOT/references/uxplay-clean/build/uxplay")
+if grep -q 'not found' <<< "$libs"; then
   echo 'Bundled UxPlay has missing shared libraries'; exit 1
 fi
 '''+s[b:]
@@ -49,41 +50,99 @@ set -Eeuo pipefail
 [[ $EUID != 0 ]] || { echo 'Run as your desktop user, not root'; exit 1; }
 HERE=$(cd -- "$(dirname -- "$0")" && pwd -P)
 DEST="$HOME/.local/share/iphone-mirror-appimage"
-if [[ ${1:-} == --configure ]]; then
-  exec /usr/bin/python "$DEST/configure-devices.py"
+STATE="$HOME/.local/state/iphone-mirror"
+mkdir -p "$STATE"
+chmod 700 "$STATE"
+LOG="$STATE/setup.log"
+if [[ ! -t 0 ]]; then
+  for term in konsole kitty alacritty xterm; do
+    if command -v "$term" >/dev/null && [[ -n ${APPIMAGE:-} ]]; then
+      exec "$term" -e "$APPIMAGE" "$@"
+    fi
+  done
+  echo 'Open this AppImage in a terminal.' >&2; exit 1
 fi
-if [[ ${1:-} == --uninstall ]]; then
-  exec bash "$DEST/uninstall.sh"
-fi
-if [[ -f "$DEST/.appimage-setup-complete" ]]; then
+exec > >(tee -a "$LOG") 2>&1
+fail() {
+  local rc=$?
+  trap - ERR
+  echo "Setup or startup failed (code $rc). Diagnostic log: $LOG"
+  systemctl --user status iphone-mirroring.service --no-pager -l || true
+  journalctl --user -u iphone-mirroring.service -n 40 --no-pager || true
+  systemctl status iphone-mirror-hid.service bluetooth.service avahi-daemon.service --no-pager -l || true
+  read -r -p 'Press Enter to close...' || true
+  exit "$rc"
+}
+trap fail ERR
+import_session() {
   for key in DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE XAUTHORITY; do
     if [[ -v $key ]]; then systemctl --user import-environment "$key"; fi
   done
-  exec systemctl --user start iphone-mirroring.service
-fi
-# First run needs an interactive terminal for sudo and pairing instructions.
-if [[ ! -t 0 ]]; then
-  if [[ -n ${APPIMAGE:-} ]]; then
-    for term in konsole kitty alacritty xterm; do
-      if command -v "$term" >/dev/null; then exec "$term" -e "$APPIMAGE" --setup; fi
-    done
+}
+check_receiver() {
+  local i pid children
+  systemctl --user reset-failed iphone-mirroring.service || true
+  systemctl --user start iphone-mirroring.service
+  for i in {1..20}; do
+    sleep 1
+    pid=$(systemctl --user show -p MainPID --value iphone-mirroring.service)
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && systemctl --user is-active --quiet iphone-mirroring.service; then
+      children=$(ps -o comm= --ppid "$pid" || true)
+      if grep -qx '[[:space:]]*uxplay[[:space:]]*' <<< "$children" &&
+         ss -ltnH 'sport = :35000' | grep -q .; then
+        sleep 2
+        if systemctl --user is-active --quiet iphone-mirroring.service && kill -0 "$pid" 2>/dev/null; then return 0; fi
+      fi
+    fi
+  done
+  echo 'AirPlay receiver did not become ready.'
+  return 1
+}
+start_all() {
+  import_session
+  local svc
+  for svc in bluetooth.service avahi-daemon.service iphone-mirror-hid.service; do
+    if ! systemctl is-active --quiet "$svc"; then
+      sudo systemctl reset-failed "$svc" || true
+      sudo systemctl start "$svc"
+    fi
+  done
+  for svc in bluetooth.service avahi-daemon.service iphone-mirror-hid.service; do
+    systemctl is-active --quiet "$svc"
+  done
+  check_receiver
+}
+if [[ ${1:-} == --uninstall ]]; then exec bash "$DEST/uninstall.sh"; fi
+if [[ -f "$DEST/.appimage-setup-complete" ]] || [[ -f "$DEST/install.sh" && -f /opt/iphone-mirror/.release-kit-installed && -f "$HOME/.config/systemd/user/iphone-mirroring.service" ]]; then
+  grep -Fq "$DEST/app/session_manager.py" "$HOME/.config/systemd/user/iphone-mirroring.service"
+  if [[ ${1:-} == --configure ]]; then exec /usr/bin/python "$DEST/configure-devices.py"; fi
+  if ! cmp -s "$HERE/payload/references/uxplay-clean/build/uxplay" "$DEST/references/uxplay-clean/build/uxplay"; then
+    systemctl --user stop iphone-mirroring.service
+    install -m 755 "$HERE/payload/references/uxplay-clean/build/uxplay" "$DEST/references/uxplay-clean/build/uxplay.new"
+    mv -f "$DEST/references/uxplay-clean/build/uxplay.new" "$DEST/references/uxplay-clean/build/uxplay"
   fi
-  echo 'First launch: run this AppImage in a terminal.' >&2; exit 1
+  start_all
+  touch "$DEST/.appimage-setup-complete"
+else
+  [[ ! -e /opt/iphone-mirror && ! -e "$DEST" && ! -e "$HOME/.config/systemd/user/iphone-mirroring.service" ]] || { echo 'Existing or incomplete installation; refusing to overwrite unrelated files.'; read -r -p 'Press Enter to close...' || true; exit 1; }
+  mkdir -p "$(dirname "$DEST")"
+  cp -a "$HERE/payload" "$DEST"
+  chmod -R u+rwX "$DEST"
+  bash "$DEST/install.sh"
+  if [[ ! -f /opt/iphone-mirror/.release-kit-installed ]]; then
+    echo 'Installation cancelled or stopped before system setup.'
+    mv "$DEST" "$DEST.incomplete.$(date +%s)"
+    exit 1
+  fi
+  start_all
+  touch "$DEST/.appimage-setup-complete"
 fi
-[[ ! -e /opt/iphone-mirror && ! -e "$DEST" && ! -e "$HOME/.config/systemd/user/iphone-mirroring.service" ]] || { echo 'Existing or incomplete installation; refusing to overwrite it.'; exit 1; }
-mkdir -p "$(dirname "$DEST")"
-cp -a "$HERE/payload" "$DEST"
-# AppImage filesystem is read-only and temporary; services must use persistent files.
-chmod -R u+rwX "$DEST"
-if ! bash "$DEST/install.sh"; then
-  echo "Setup failed. Inspect $DEST; do not delete an existing system installation."
-  exit 1
-fi
-# The existing installer can return success when the user cancels.
-[[ -f /opt/iphone-mirror/.release-kit-installed && -f "$HOME/.config/systemd/user/iphone-mirroring.service" ]] || { echo 'Setup cancelled or incomplete.'; exit 1; }
-touch "$DEST/.appimage-setup-complete"
-echo 'Setup complete. Pair devices and configure routing using the README.'
-echo "Configure later: $APPIMAGE --configure"
+echo 'AirPlay and Bluetooth services are running.'
+echo 'On your iPhone or iPad, open Screen Mirroring and select iPhone Mirror.'
+echo 'The PIN appears below when your device connects.'
+echo "To configure touch and keyboard: ${APPIMAGE:-$0} --configure"
+exec journalctl --user -u iphone-mirroring.service -n 0 -f
+
 RUN
 chmod +x "$app/AppRun"
 cat > "$app/iphone-mirroring.desktop" <<'DESKTOP'
@@ -95,8 +154,8 @@ Icon=iphone-mirroring
 Terminal=true
 Categories=Utility;Network;
 DESKTOP
-cp "$payload/app/assets/iphone-mirroring.svg" "$app/iphone-mirroring.svg"
-ln -s iphone-mirroring.svg "$app/.DirIcon"
+rsvg-convert -w 256 -h 256 "$payload/app/assets/iphone-mirroring.svg" -o "$app/iphone-mirroring.png"
+ln -s iphone-mirroring.png "$app/.DirIcon"
 # Use a separately downloaded official appimagetool, supplied as argument.
 tool=${1:?Usage: bash build-appimage.sh /path/to/appimagetool-x86_64.AppImage}
 [[ -x $tool ]] || { echo 'appimagetool must be executable'; exit 1; }
