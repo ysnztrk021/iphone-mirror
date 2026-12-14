@@ -1,0 +1,55 @@
+diff --git a/renderers/audio_renderer.c b/renderers/audio_renderer.c
+index e3b4620..f85c026 100644
+--- a/renderers/audio_renderer.c
++++ b/renderers/audio_renderer.c
+@@ -32,7 +32,7 @@ static GstClockTime gst_audio_pipeline_base_time = GST_CLOCK_TIME_NONE;
+ static logger_t *logger = NULL;
+ const char * format[NFORMATS];
+ 
+-static const gchar *avdec_aac = "avdec_aac";
++static const gchar *avdec_aac = "fdkaacdec";
+ static const gchar *avdec_alac = "avdec_alac";
+ static gboolean aac = FALSE;
+ static gboolean alac = FALSE;
+@@ -150,7 +150,7 @@ void audio_renderer_init(logger_t *render_logger, const char* audiosink, const b
+         switch (i) {
+         case 0:    /* AAC-ELD */
+         case 2:    /* AAC-LC */
+-            if (aac) g_string_append(launch, "avdec_aac ! ");
++            if (aac) g_string_append(launch, "fdkaacdec ! ");
+             break;
+         case 1:    /* ALAC */
+             if (alac) g_string_append(launch, "avdec_alac ! ");
+@@ -308,6 +308,8 @@ void  audio_renderer_start(unsigned char *ct) {
+     }
+ }
+ 
++static int mirror_last_seq = -1;
++
+ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned short *seqnum, uint64_t *ntp_time) {
+     GstBuffer *buffer = NULL;
+ 
+@@ -365,6 +367,15 @@ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned s
+         break;
+     }
+     if (valid) {
++        if (renderer->ct == 8) {
++            if (mirror_last_seq >= 0 &&
++                *seqnum != (unsigned short)(mirror_last_seq + 1)) {
++                GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DISCONT);
++                g_print("[AUDIO FIX] Discontinuity: %d -> %u\n",
++                        mirror_last_seq, (unsigned int)*seqnum);
++            }
++            mirror_last_seq = *seqnum;
++        }
+         gst_app_src_push_buffer(GST_APP_SRC(renderer->appsrc), buffer);
+     } else {
+         logger_log(logger, LOGGER_ERR, "*** ERROR invalid  audio frame (compression_type %d) skipped ", renderer->ct);
+@@ -387,6 +398,7 @@ void audio_renderer_set_volume(double volume) {
+ }
+ 
+ void audio_renderer_flush() {
++    mirror_last_seq = -1;
+ }
+ 
+ void audio_renderer_destroy() {
