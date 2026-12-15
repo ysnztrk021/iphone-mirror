@@ -264,6 +264,26 @@ def client():
     mapping.update({getattr(e,'KEY_'+c):30+i for i,c in enumerate('1234567890')})
     for name,val in {'ENTER':40,'ESC':41,'BACKSPACE':42,'TAB':43,'SPACE':44,'MINUS':45,'EQUAL':46,'LEFTBRACE':47,'RIGHTBRACE':48,'BACKSLASH':49,'SEMICOLON':51,'APOSTROPHE':52,'GRAVE':53,'COMMA':54,'DOT':55,'SLASH':56,'CAPSLOCK':57,'INSERT':73,'HOME':74,'PAGEUP':75,'DELETE':76,'END':77,'PAGEDOWN':78,'RIGHT':79,'LEFT':80,'DOWN':81,'UP':82,'102ND':100}.items(): mapping[getattr(e,'KEY_'+name)]=val
     mapping.update({getattr(e,'KEY_F'+str(n)):57+n for n in range(1,13)})
+    # USB HID positions, independent of the active XKB layout. iOS applies its own layout.
+    # XWayland native scan codes are XKB keycodes (evdev + 8).
+    import subprocess
+    try:
+        xkb = subprocess.check_output(["setxkbmap", "-query"], text=True, timeout=2,
+                                      stderr=subprocess.DEVNULL)
+        print("[KEYBOARD] XWayland configuration:\n" + xkb.strip(), flush=True)
+    except (OSError, subprocess.SubprocessError):
+        print("[KEYBOARD] XKB query unavailable; using physical key positions.", flush=True)
+    for name,val in {
+        'NUMLOCK':83,'KPSLASH':84,'KPASTERISK':85,'KPMINUS':86,
+        'KPPLUS':87,'KPENTER':88,'KP1':89,'KP2':90,'KP3':91,
+        'KP4':92,'KP5':93,'KP6':94,'KP7':95,'KP8':96,'KP9':97,
+        'KP0':98,'KPDOT':99,'KPEQUAL':103,'KPCOMMA':133,
+        'SYSRQ':70,'SCROLLLOCK':71,'PAUSE':72,'COMPOSE':101,
+    }.items():
+        code=getattr(e,'KEY_'+name,None)
+        if code is not None: mapping[code]=val
+    mapping.update({getattr(e,'KEY_F'+str(n)):104+n-13 for n in range(13,25)
+                    if hasattr(e,'KEY_F'+str(n))})
     mods={getattr(e,'KEY_'+name):1<<i for i,name in enumerate(('LEFTCTRL','LEFTSHIFT','LEFTALT','LEFTMETA','RIGHTCTRL','RIGHTSHIFT','RIGHTALT','RIGHTMETA'))}
     s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
     try: s.connect(address(os.getuid()))
